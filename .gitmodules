@@ -1,0 +1,6 @@
+[submodule "XenonRecomp"]
+	path = XenonRecomp
+	url = https://github.com/hedge-dev/XenonRecomp.git
+[submodule "DA2Recomp/thirdparty/SDL"]
+	path = DA2Recomp/thirdparty/SDL
+	url = https://github.com/libsdl-org/SDL.git

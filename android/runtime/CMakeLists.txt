@@ -1,0 +1,204 @@
+# DA2Recomp's runtime for ARM64 Android: the kernel (threads, objects, memory, VFS, XAM),
+# the XMA audio decoder, Xenia's Vulkan GPU (xenia-vulkan/), the null command processor,
+# the game's hooks, menu patches, settings and the generated game code, as one static
+# library (daodroid-runtime) with two front ends:
+#   daodroid_headless  a command-line executable for adb: no window, no SDL (phases 3-4)
+#   libdaodroid.so     the app's game library (android/app/src/main/cpp, phase 5)
+# See docs/PHASE3_runbook.md, PHASE4_runbook.md and PHASE5_runbook.md.
+#
+#   cmake -G Ninja -S android/runtime -B build/runtime \
+#     -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+#     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DCMAKE_BUILD_TYPE=Release
+cmake_minimum_required(VERSION 3.22)
+project(Da2DroidRuntime C CXX ASM)
+
+if (NOT ANDROID)
+    message(FATAL_ERROR "This target is for the Android NDK toolchain.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+# (SoD) sod360's layout: DA2Recomp/ is the runtime (RECOMP), ppc/ the generated code,
+# XenonRecomp/ the patched recompiler checkout; xenia-canary's third_party is read from the
+# DAO checkout (never written), as for xenia-vulkan.
+set(DA2_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+get_filename_component(DA2_ROOT ${DA2_ROOT} ABSOLUTE)
+set(RECOMP ${DA2_ROOT}/DA2Recomp)
+set(DA2_SRC ${RECOMP}/DA2Recomp)
+# XDROID360_PROFILE_BUILD (the same option in both games' runtimes): build only what the game
+# profile ships (the runtime, its dependencies, the front end), with no generated game code.
+# The runtime then compiles against android/profile/inputs: the two headers XenonRecomp
+# generates that it includes (ppc_config.h: the image's addresses and sizes; ppc_context.h:
+# the template plus three lines), committed so that CI needs no game. scripts/make_profile.sh
+# builds this way; the phone links the generated code in.
+option(XDROID360_PROFILE_BUILD "Build only the game profile's libraries (no generated game code)" OFF)
+if (XDROID360_PROFILE_BUILD)
+    set(DA2_PPC_DIR ${DA2_ROOT}/android/profile/inputs)
+else()
+    # The generated code: ../ppc next to this checkout (config/DA2.toml writes it there).
+    set(DA2_PPC_DIR ${DA2_ROOT}/../ppc CACHE PATH "XenonRecomp output directory")
+endif()
+set(XENON_ROOT ${DA2_ROOT}/XenonRecomp)
+set(XENON_TP ${XENON_ROOT}/thirdparty)
+include(${DA2_ROOT}/cmake/XDroid360Root.cmake)
+set(DA2_XENIA_CANARY "${XDROID360_ROOT}/recomp/tools/xenia-canary" CACHE PATH "xenia-canary checkout (third_party)")
+set(XE_TP ${DA2_XENIA_CANARY}/third_party)
+
+# ---------------------------------------------------------------- generated game code
+
+if (NOT XDROID360_PROFILE_BUILD)
+    add_subdirectory(${DA2_ROOT}/android/ppc ${CMAKE_BINARY_DIR}/ppc)
+endif()
+
+# ---------------------------------------------------------------- Xenia (Vulkan GPU)
+
+# (SoD) The Xenia shared with DAO: DAO's xenia-vulkan, on DAORecomp's vendored Xenia, used
+# read-only from the DAO checkout (the shared plan's A5-xv).
+set(DA2_SHARED_XENIA_VULKAN "${XDROID360_ROOT}/xenia-vulkan" CACHE PATH "DAO's xenia-vulkan (read-only)")
+get_filename_component(DA2_SHARED_XENIA ${DA2_SHARED_XENIA_VULKAN}/../recomp/xenia ABSOLUTE)
+add_subdirectory(${DA2_SHARED_XENIA_VULKAN} ${CMAKE_BINARY_DIR}/xenia-vulkan)
+
+# ---------------------------------------------------------------- the native renderer
+
+# (SoD) XDroid360's EDRAM-free renderer from nfsmw-android (native-renderer/NOTICE.md), next to
+# Xenia's GPU emulation, read-only from the XDroid360 checkout like xenia-vulkan; config.toml
+# [xenia] dao_gpu_renderer picks one at startup (native_host.h).
+set(XDROID360_SOURCE_ROOT ${XDROID360_ROOT})
+set(XDROID360_DEPS_ROOT ${XDROID360_ROOT})
+set(XDROID360_GEN_DIR ${CMAKE_BINARY_DIR}/xenia-vulkan/gen)
+add_subdirectory(${XDROID360_ROOT}/native-renderer ${CMAKE_BINARY_DIR}/native-renderer)
+add_dependencies(native-renderer xenia-spirv-shaders)
+
+# ---------------------------------------------------------------- XenonUtils (XEX loading)
+
+add_library(XenonUtils STATIC
+    ${XENON_ROOT}/XenonUtils/xex.cpp
+    ${XENON_ROOT}/XenonUtils/image.cpp
+    ${XENON_ROOT}/XenonUtils/xex_patcher.cpp
+    ${XENON_ROOT}/XenonUtils/memory_mapped_file.cpp
+    ${XENON_TP}/libmspack/libmspack/mspack/lzxd.c
+    ${XENON_TP}/tiny-AES-c/aes.c)
+target_include_directories(XenonUtils
+    PUBLIC ${XENON_ROOT}/XenonUtils ${XENON_TP}/simde
+    PRIVATE ${XENON_TP}/libmspack/libmspack/mspack ${XENON_TP}/tiny-AES-c ${XENON_TP}/TinySHA1)
+target_compile_options(XenonUtils PRIVATE -w)
+
+# ---------------------------------------------------------------- FFmpeg subset (XMA)
+
+set(XE_TARGET_X86_64 FALSE)
+set(XE_TARGET_AARCH64 TRUE)
+# The NEON files (ffmpeg-xenia/config.h declares them external for aarch64), assembled by
+# clang; xenia-canary's third_party CMake defines this helper, ffmpeg.cmake only calls it.
+set(XE_HAS_GAS_ASM TRUE)
+function(xe_add_gas_sources target)
+    set_source_files_properties(${ARGN} PROPERTIES LANGUAGE ASM)
+    target_sources(${target} PRIVATE ${ARGN})
+endfunction()
+include(${DA2_SHARED_XENIA}/ffmpeg.cmake)
+
+# ---------------------------------------------------------------- the runtime
+
+# The build descriptor the runtime reads the image layout and function table from
+# (DA2RecompLib/build_info.cpp, compiled per generated library as DA2Recomp does). In a
+# profile build the phone compiles it (the recipe's build-info step).
+if (NOT XDROID360_PROFILE_BUILD)
+    add_library(daobuildinfo STATIC ${CMAKE_CURRENT_SOURCE_DIR}/build_info_android.cpp)
+    target_include_directories(daobuildinfo PRIVATE ${DA2_PPC_DIR} ${RECOMP}/DA2RecompLib ${XENON_TP}/simde)
+    target_compile_definitions(daobuildinfo PRIVATE DA2_BUILD_INFO=Da2BuildDisc DA2_BUILD_MAPPINGS=PPCFuncMappings)
+endif()
+
+# Everything both front ends share. Not here: input/input.cpp and apu/audio_output.cpp
+# (SDL3: real in the app, a shim in the headless build), the UI overlays (ImGui over the
+# game: keyboard, notices, photo mode, cheats; not ported yet, stubbed by each front end).
+add_library(daodroid-runtime STATIC
+    ${DA2_SRC}/kernel/game_build.cpp
+    ${DA2_SRC}/kernel/import_stubs.cpp
+    ${DA2_SRC}/kernel/memory.cpp
+    ${DA2_SRC}/kernel/module.cpp
+    ${DA2_SRC}/kernel/objects.cpp
+    ${DA2_SRC}/kernel/thread.cpp
+    ${DA2_SRC}/kernel/title_update.cpp
+    ${DA2_SRC}/kernel/vfs.cpp
+    ${DA2_SRC}/kernel/xam.cpp
+    ${DA2_SRC}/kernel/xboxkrnl_io.cpp
+    ${DA2_SRC}/kernel/xboxkrnl_memory.cpp
+    ${DA2_SRC}/kernel/xboxkrnl_rtl.cpp
+    ${DA2_SRC}/kernel/xboxkrnl_threading.cpp
+    ${DA2_SRC}/kernel/xnet.cpp
+    ${DA2_SRC}/kernel/xboxkrnl_dpc.cpp
+    ${DA2_SRC}/kernel/game_log.cpp
+    ${DA2_SRC}/kernel/text_db.cpp
+    ${DA2_SRC}/apu/audio.cpp
+    ${DA2_SRC}/apu/xma_decoder.cpp
+    ${DA2_SRC}/apu/xma_trace.cpp
+    ${DA2_SRC}/gpu/command_processor.cpp
+    ${DA2_SRC}/gpu/video.cpp
+    ${DA2_SRC}/gpu/camera_fov.cpp
+    ${DA2_SRC}/gpu/xenia_memory.cpp
+    ${DA2_SRC}/content/installed.cpp
+    ${DA2_SRC}/content/save_backups.cpp
+    ${DA2_SRC}/patches/patches.cpp
+    ${DA2_SRC}/ui/erf.cpp
+    ${DA2_SRC}/ui/menu_movies.cpp
+    ${DA2_SRC}/ui/graphics_menu.cpp
+    ${DA2_SRC}/settings.cpp
+    ${DA2_SRC}/files.cpp
+    ${DA2_SRC}/log.cpp
+    ${DA2_SRC}/hash.cpp
+    ${DA2_SRC}/program.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/profiler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/xenia_host_vulkan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/native_host.cpp
+    ${DA2_SRC}/gpu/native_hooks.cpp)
+target_include_directories(daodroid-runtime PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DA2_SRC}
+    ${DA2_PPC_DIR}
+    ${RECOMP}/DA2RecompLib
+    ${DA2_SHARED_XENIA}/src
+    ${XE_TP}/fmt/include
+    ${XE_TP}/tomlplusplus/include
+    ${XE_TP}/ffmpeg-xenia
+    ${XE_TP}/FFmpeg
+    ${XENON_TP}/TinySHA1)
+target_compile_definitions(daodroid-runtime PUBLIC FMT_HEADER_ONLY=1)
+# The runtime's own sources (DA2Recomp/) are built with these; the generated code and
+# Xenia have their own.
+set(DA2_RUNTIME_OPTIONS
+    -fexceptions -frtti
+    -fno-strict-aliasing
+    -ffp-contract=off
+    -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function)
+target_compile_options(daodroid-runtime PRIVATE ${DA2_RUNTIME_OPTIONS})
+if (XDROID360_PROFILE_BUILD)
+    target_link_libraries(daodroid-runtime PUBLIC XenonUtils dao-xenia-vulkan native-renderer libavcodec libavutil log)
+else()
+    target_link_libraries(daodroid-runtime PUBLIC daobuildinfo daoppc XenonUtils dao-xenia-vulkan native-renderer libavcodec libavutil log)
+endif()
+# The native renderer is linked: the game's D3D hooks into it (gpu/native_hooks.cpp, under
+# XDROID360_NATIVE_RENDERER) are compiled, and they and native_host.cpp see the renderer's
+# headers (its compat layer first), as in DAO's runtime.
+target_compile_definitions(daodroid-runtime PRIVATE XDROID360_NATIVE_RENDERER=1)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/native_host.cpp ${DA2_SRC}/gpu/native_hooks.cpp
+    PROPERTIES INCLUDE_DIRECTORIES "${XDROID360_ROOT}/native-renderer/compat;${XDROID360_ROOT}/native-renderer/src")
+
+# ---------------------------------------------------------------- headless front end
+
+# (Not in a profile build: it would need the generated code.)
+if (XDROID360_PROFILE_BUILD)
+    return()
+endif()
+
+add_executable(daodroid_headless
+    ${DA2_SRC}/input/input.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/main_headless.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/stubs.cpp)
+# shim/SDL3/SDL.h: no SDL in the headless build (input.cpp keeps DA2_INPUT_SCRIPT).
+target_include_directories(daodroid_headless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim)
+target_compile_definitions(daodroid_headless PRIVATE DA2_HEADLESS=1)
+target_compile_options(daodroid_headless PRIVATE ${DA2_RUNTIME_OPTIONS})
+target_link_libraries(daodroid_headless PRIVATE daodroid-runtime)
+# The recompiled main thread runs on this thread's stack: as deep as the guest's.
+target_link_options(daodroid_headless PRIVATE -Wl,-z,stack-size=16777216)

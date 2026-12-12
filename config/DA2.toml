@@ -1,0 +1,75 @@
+# XenonRecomp config for Dragon Age II (X360, title 4541090B, media 01433671, XEX v3,
+# kernel/XDK 2.0.20315, default.xex sha256 e6c1db50...). Modeled on DAORecomp's config/DAO.toml
+# and ME1Recomp's config/ME1.toml.
+# Run from this folder (XenonRecomp prefixes the config's directory to relative paths): the game
+# is extracted to ../../game (next to this checkout) and the code goes to ../../ppc.
+[main]
+file_path = "../../game/default.xex"
+out_directory_path = "../../ppc"
+switch_table_file_path = "DA2_switch_tables.toml"
+
+# Optimizations stay off until the recompilation runs correctly (as DAO).
+skip_lr = false
+skip_msr = false
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_argument_as_local = false
+non_volatile_as_local = false
+
+# AUTO-FUNCTIONS (scripts/fix_functions.py)
+functions = [
+    { address = 0x8218C710, size = 0x9C },
+    { address = 0x8242F858, size = 0xFC },
+    { address = 0x82432060, size = 0xA0 },
+    { address = 0x8246B8F8, size = 0x8C },
+    { address = 0x82492168, size = 0x18C },
+    { address = 0x824A6D28, size = 0xDC },
+    { address = 0x824CE748, size = 0x554 },
+    { address = 0x82587FE8, size = 0x60 },
+    { address = 0x82588048, size = 0x58 },
+    { address = 0x82591EF8, size = 0x1F8 },
+    { address = 0x825E9660, size = 0x44 },
+    { address = 0x825E96A8, size = 0x44 },
+    { address = 0x82652CE0, size = 0x110 },
+    { address = 0x826A7B98, size = 0x114 },
+    { address = 0x8276FE68, size = 0x80 },
+    { address = 0x8286DA30, size = 0x68 },
+    { address = 0x8286DA98, size = 0x64 },
+    { address = 0x8286DB00, size = 0x5C },
+    { address = 0x8286DB60, size = 0x198 },
+    { address = 0x8286DCF8, size = 0x16C },
+    { address = 0x82A44DD8, size = 0x2C },
+    { address = 0x82A61618, size = 0x178 },
+    { address = 0x82A64468, size = 0xC8 },
+    { address = 0x82A7C498, size = 0x164 },
+    { address = 0x82A7FBB0, size = 0x33C },
+    { address = 0x82A85B20, size = 0x134 },
+    { address = 0x82AD5B70, size = 0xA0 },
+    { address = 0x82AFD838, size = 0x204 },
+    { address = 0x82B69B58, size = 0x110 },
+]
+# END AUTO-FUNCTIONS
+
+# Found by byte pattern (scripts/find_helpers.py), one hit each.
+restgprlr_14_address = 0x82AD4F20
+savegprlr_14_address = 0x82AD4ED0
+restfpr_14_address = 0x82AD595C
+savefpr_14_address = 0x82AD5910
+restvmx_14_address = 0x82AD8F18
+savevmx_14_address = 0x82AD8C80
+restvmx_64_address = 0x82AD8FAC
+savevmx_64_address = 0x82AD8D14
+
+# longjmp calls RtlUnwind (same bytes as ME1's); setjmp starts with a hook check
+# (lis r4,0x82DC; lwz r0,0xB4C(r4); bnectr) and then stores f14.. (stfd f14,0(r3)).
+longjmp_address = 0x82ADDD90
+setjmp_address = 0x82ADE1C0
+
+invalid_instructions = [
+    { data = 0x00000000, size = 4 }, # padding
+    { data = 0x82CF61DC, size = 8 }, # exception-handler record (73 functions)
+    { data = 0x82AE10E0, size = 8 }, # exception-handler record (10 functions)
+    { data = 0x82AF1060, size = 8 }, # exception-handler record (1 function)
+]
