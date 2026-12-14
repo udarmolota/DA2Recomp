@@ -118,6 +118,26 @@ namespace da2::gpu::native
             if (!rex::cvar::GetFlagInfo("xdroid360_borrado_d3d_vertices") ||
                 !rex::cvar::SetFlagByName("xdroid360_borrado_d3d_vertices", "1"))
                 LOGW("Native renderer setting xdroid360_borrado_d3d_vertices: not set");
+            // (DA2) Its distortion pass reads an offset texture (640x360 at EDRAM base 400) that the
+            // game clears to neutral grey with a D3D Clear carrying the colour in its vertices. The
+            // renderer's rule that a depth-mode clear also clears the 8-bit colour targets at that
+            // base (the minimap board needs it) then turned it transparent white: the whole scene
+            // came out shifted by 72 pixels, its bottom strip mirrored. 3 = that rule, but not for a
+            // target whose last write was such a vertex clear.
+            if (!rex::cvar::GetFlagInfo("xdroid360_borrado_d3d_color") ||
+                !rex::cvar::SetFlagByName("xdroid360_borrado_d3d_color", "3"))
+                LOGW("Native renderer setting xdroid360_borrado_d3d_color: not set (an older renderer?)");
+            // (DA2) The engine's visibility (Umbra) issues about 75 occlusion queries a frame and
+            // draws only what they report visible. The renderer's measured mode writes each query
+            // the last count measured for that query structure, from an earlier frame, which suits
+            // one sun-flare query but not a pool of structures reused for different objects: a
+            // stale 0 culled visible objects for a few frames (single objects, in turn, lost a
+            // layer and went light for a moment; about 1,100 draws a 10 s came and went). 0 = the
+            // faked count, everything visible, as under Xenia (occlusion_query = "fake") and as
+            // the renderer already does on Mali.
+            if (!rex::cvar::GetFlagInfo("nfsmw_nativo_oclusion") ||
+                !rex::cvar::SetFlagByName("nfsmw_nativo_oclusion", "0"))
+                LOGW("Native renderer setting nfsmw_nativo_oclusion: not set (an older renderer?)");
             // And one of Most Wanted's savings off: it leaves alpha-tested draws out of the shadow
             // maps (that game's trees and fences), and here the characters' clothes and the foliage
             // are alpha tested, so only a character's head cast a shadow.

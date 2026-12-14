@@ -5,50 +5,40 @@
 //     already patched by D3D, so it can't be looked up by content);
 //   - which shaders each Draw* had bound, with its primitive type and count, so the ring can pair
 //     the draw with its shaders.
-// (ME1) Mass Effect's XDK Direct3D (2.0.4802, at 0x8221F000-0x8223FFFF), found by matching State of
-// Decay's functions instruction by instruction (da2/scripts/match_d3d.py) and by their arguments in
-// the generated code; the addresses agree with masseffect-nx's (RU edition, me_d3d_trace.cpp):
-//   DrawVertices sub_82227F68 (dev, prim, start, count), DrawIndexedVertices sub_82228358 (dev, prim,
-//     base, start, count): 0.57 and 0.53 against SoD's;
-//   BeginVertices sub_82227550 (dev, prim, count, stride; DrawVerticesUP sub_822279E8 calls it and
-//     copies the data) as the UP draw, BeginIndexedVertices sub_82227A30 (dev, prim, base, vertices,
-//     index count, index format, stride) as the indexed UP draw: count in r5 and r7, as the
-//     renderer reads them;
-//   SetVertexShader sub_822197E0 (0.70) stores the shader at device +0x3080, SetPixelShader
-//     sub_82219528 (0.72) at +0x307C.
-// Unreal Engine 3 builds its shader objects in place from its shader cache, so they never pass
-// through D3D's creation function (sub_82219418): the container is identified when the shader is
-// set, from the object itself. A vertex shader keeps a copy of its container's virtual part at
-// +0x368 and points to its microcode at [+0x20], a pixel shader at +0x28 and [+0x18] (as
-// masseffect-nx found). D3D patches a vertex shader's microcode in place the first time it binds
-// it to a vertex declaration (sub_8222F640, r3 the vertex shader, r7 the pixel shader), so that
-// one is hooked too and identifies both before the original runs.
+// (DA2) Dragon Age II runs on the Eclipse engine like Dragon Age: Origins and builds its shaders
+// through D3D's creation functions from the containers in packages/core/data/shaders.erf, so the
+// hooks are DAORecomp's (gpu/native_hooks.cpp there) at DA2's addresses. Its XDK Direct3D
+// (2.0.20315) was matched to DAO's instruction by instruction (scripts/match_dao.py in the
+// workspace):
+//   CreateVertexShader sub_8261E668, CreatePixelShader sub_8261E480 (1.00 each): r3 the container
+//     on entry, the new object in r3 on return (0 on failure).
+//   DrawVertices sub_826285A0 (dev, prim, start, count; 0.93), DrawIndexedVertices sub_826289B8
+//     (dev, prim, base, start, count; 0.93), DrawVerticesUP sub_82627F78 (dev, prim, count, data,
+//     stride; 0.94), DrawIndexedVerticesUP sub_82628500 (dev, prim, min index, vertices, count,
+//     ...; 0.97).
+//   The device keeps the bound vertex shader at +0x3248 and the pixel shader at +0x3244
+//     (SetVertexShader sub_8261CB98 0.96, SetPixelShader sub_8261C990 0.95; DAO's +0x31A0 and
+//     +0x319C).
 #include "stdafx.h"
 
 #ifdef XDROID360_NATIVE_RENDERER
 
 #include "kernel/function.h"
 #include "kernel/game_build.h"
-#include "kernel/memory.h"
 #include "kernel/vfs.h"
 
 #include "nfsmw_nativo_ganchos.h"
 
 #include <fstream>
 #include <mutex>
-#include <unordered_map>
 #include <unordered_set>
 
 namespace
 {
     namespace nativo = nfsmw::nativo;
 
-    constexpr uint32_t kBoundVertexShader = 0x3080;
-    constexpr uint32_t kBoundPixelShader = 0x307C;
-
-    // Where a shader object keeps its container (see above).
-    constexpr uint32_t kVsVirtualPart = 0x368, kVsMicrocode = 0x20;
-    constexpr uint32_t kPsVirtualPart = 0x28, kPsMicrocode = 0x18;
+    constexpr uint32_t kBoundVertexShader = 0x3248;
+    constexpr uint32_t kBoundPixelShader = 0x3244;
     constexpr uint32_t kMaxContainer = 0x10000; // the renderer's own limit
 
     // The device offsets, set once when the library loads (before the game makes a device).
@@ -57,23 +47,27 @@ namespace
         ConfigureDevice() { nativo::ConfigurarDispositivoD3D(kBoundVertexShader, kBoundPixelShader); }
     } s_configureDevice;
 
+    // A container the shader library doesn't have (a shader D3D or Scaleform builds while the game
+    // runs, which isn't in shaders.erf). Each is written once to
+    // userdata/runtime_shaders/{vs,ps}_<FNV-1a 64 of the container>.bin, for the next library build.
     std::mutex s_mutex;
-    // Object -> the microcode it pointed to when it was identified: a new shader made at a freed
-    // object's address points elsewhere, so it is identified again.
-    std::unordered_map<uint32_t, uint32_t> s_identified[2];
-    uint32_t s_scratch = 0; // guest buffer the container is put together in (under s_mutex)
-
-    // A container the shader library doesn't have: the shaders Direct3D and Scaleform build while
-    // the game runs (video, UI), which aren't on the disc. Each is written once to
-    // userdata/runtime_shaders/{vs,ps}_<FNV-1a 64 of the container>.bin, the naming of
-    // da2/scripts/ue3_shaders.py, so the next library build can take them in. Under s_mutex.
     std::unordered_set<uint64_t> s_saved;
 
-    void SaveUnknown(const uint8_t* container, size_t size, bool vertex)
+    void SaveUnknown(uint8_t* base, uint32_t container, bool vertex)
     {
+        // A container: its magic, the virtual part's size, the physical part's (microcode) size,
+        // then the two parts back to back.
+        const uint32_t virtualSize = PPC_LOAD_U32(container + 4);
+        const uint32_t physicalSize = PPC_LOAD_U32(container + 8);
+        if ((PPC_LOAD_U32(container) & ~1u) != 0x102A1100u || virtualSize < 24 ||
+            uint64_t(virtualSize) + physicalSize > kMaxContainer)
+            return;
+        const uint8_t* bytes = base + container;
+        const size_t size = size_t(virtualSize) + physicalSize;
         uint64_t hash = 1469598103934665603ull;
         for (size_t i = 0; i < size; i++)
-            hash = (hash ^ container[i]) * 1099511628211ull;
+            hash = (hash ^ bytes[i]) * 1099511628211ull;
+        std::lock_guard lock(s_mutex);
         if (!s_saved.insert(hash).second)
             return;
         const auto folder = da2::kernel::VfsUserRoot() / "runtime_shaders";
@@ -83,55 +77,20 @@ namespace
         if (std::filesystem::exists(path, error))
             return;
         std::ofstream out(path, std::ios::binary);
-        out.write(reinterpret_cast<const char*>(container), std::streamsize(size));
+        out.write(reinterpret_cast<const char*>(bytes), std::streamsize(size));
         LOGI("Native renderer: saved the unknown {} shader {}", vertex ? "vertex" : "pixel", path.filename().string());
     }
 
-    void Identify(uint8_t* base, uint32_t object, bool vertex)
-    {
-        if (!object)
-            return;
-        const uint32_t part = object + (vertex ? kVsVirtualPart : kPsVirtualPart);
-        const uint32_t signature = PPC_LOAD_U32(part);
-        if ((signature & ~1u) != 0x102A1100u || (signature & 1) != uint32_t(vertex))
-            return;
-        const uint32_t virtualSize = PPC_LOAD_U32(part + 4);
-        const uint32_t physicalSize = PPC_LOAD_U32(part + 8);
-        const uint32_t microcode = PPC_LOAD_U32(object + (vertex ? kVsMicrocode : kPsMicrocode));
-        if (virtualSize < 24 || !microcode || uint64_t(virtualSize) + physicalSize > kMaxContainer)
-            return;
-
-        std::lock_guard lock(s_mutex);
-        auto& seen = s_identified[vertex];
-        if (const auto it = seen.find(object); it != seen.end() && it->second == microcode)
-            return;
-        if (!s_scratch)
-            s_scratch = da2::kernel::KernelAlloc(kMaxContainer, 16);
-        if (!s_scratch)
-            return;
-        memcpy(base + s_scratch, base + part, virtualSize);
-        memcpy(base + s_scratch + virtualSize, base + microcode, physicalSize);
-        const auto* entry = nativo::ganchos_detalle::IdentificarCreacion(base, s_scratch, vertex);
-        nativo::ganchos_detalle::RecordarCreacion(object, entry, vertex);
-        seen[object] = microcode;
-        if (!entry)
-            SaveUnknown(base + s_scratch, virtualSize + physicalSize, vertex);
-    }
-
-    // r3 the device, r4 the shader.
     template <bool kVertex>
-    void SetShaderHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    void CreateShaderHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
-        Identify(base, ctx.r4.u32, kVertex);
+        const uint32_t container = ctx.r3.u32;
+        const auto* entry = nativo::ganchos_detalle::IdentificarCreacion(base, container, kVertex);
+        if (!entry && container)
+            SaveUnknown(base, container, kVertex);
         original(ctx, base);
-    }
-
-    // D3D's first bind of a vertex shader to a declaration: r3 the vertex shader, r7 the pixel shader.
-    void FirstBindHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
-    {
-        Identify(base, ctx.r3.u32, true);
-        Identify(base, ctx.r7.u32, false);
-        original(ctx, base);
+        if (ctx.r3.u32 != 0)
+            nativo::ganchos_detalle::RecordarCreacion(ctx.r3.u32, entry, kVertex);
     }
 
     // r3 the device; r4..r7 as the call has them (the renderer reads type and count from them).
@@ -144,13 +103,13 @@ namespace
         nativo::TerminarDibujo();
     }
 
-    void SetVertexShaderHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    void CreateVertexShaderHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
-        SetShaderHook<true>(ctx, base, original);
+        CreateShaderHook<true>(ctx, base, original);
     }
-    void SetPixelShaderHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    void CreatePixelShaderHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
-        SetShaderHook<false>(ctx, base, original);
+        CreateShaderHook<false>(ctx, base, original);
     }
     void DrawVerticesHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
@@ -160,11 +119,11 @@ namespace
     {
         DrawHook<nativo::FuncionDibujo::kIndexados>(ctx, base, original);
     }
-    void BeginVerticesHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    void DrawVerticesUPHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
         DrawHook<nativo::FuncionDibujo::kVerticesUP>(ctx, base, original);
     }
-    void BeginIndexedVerticesHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    void DrawIndexedVerticesUPHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
         DrawHook<nativo::FuncionDibujo::kIndexadosUP>(ctx, base, original);
     }
@@ -177,35 +136,179 @@ namespace da2::gpu::native
 
 namespace
 {
-    // (ME1) Unreal Engine 3's switch for 2x MSAA with predicated tiling: a word in the data section
-    // (1 on the disc; D3D's init sets it to 0 itself in SD video modes). At 1280x720 the game draws
-    // its scene in two tiles (512 + 208 lines) with predicated packets, which the EDRAM-free renderer
-    // doesn't put back together: the bottom strip came out misplaced and blown out on the S25. With
-    // it 0 the scene is one tile, without the 2x MSAA edges. masseffect-nx does the same
-    // (masseffect_game_msaa = 0, me_render_ring.cpp); Xenia's ME1 patch "Black Shading Fix" writes
-    // the same word. Only with the native renderer: Xenia emulates the tiles.
-    constexpr uint32_t kMsaaTiling = 0x82E5DCD4;
+    // The engine's switch for its MSAA scene in predicated tiles: a byte in the data section (1 on
+    // the disc, never written by the code), which sub_8241D570 copies to 82D13149, the flag the
+    // per-tile pass setup (sub_824213D8, tile rectangles 1280x512 and 1280x208 at 82D13154) and
+    // three other readers test. At 1280x720 the scene is drawn in two tiles, which the EDRAM-free
+    // renderer doesn't put back together: the bottom strip came out mirrored on the phone. With it
+    // 0 the scene is one tile (without the MSAA edges), as with Mass Effect's word. Only with the
+    // native renderer: Xenia emulates the tiles.
+    constexpr uint32_t kSceneTiling = 0x82D13148;
+    constexpr uint32_t kSceneTilingCopy = 0x82D13149;
 
-    // sub_82D3BDF0 runs in the game's static initializers (it sets up the render command buffer),
-    // before the D3D init reads or writes the word.
-    void RenderBufferInitHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    void SceneTilingCopyHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
-        if (da2::gpu::native::Active())
+        const bool native = da2::gpu::native::Active();
+        if (native && PPC_LOAD_U8(kSceneTiling) != 0)
         {
-            PPC_STORE_U32(kMsaaTiling, 0);
-            LOGI("Native renderer: the game's MSAA and predicated tiling off");
+            PPC_STORE_U8(kSceneTiling, 0);
+            LOGI("Native renderer: the scene's MSAA tiling off");
+        }
+        original(ctx, base);
+        if (native)
+            PPC_STORE_U8(kSceneTilingCopy, 0);
+    }
+}
+
+GAME_HOOK_ONE(sub_8241D570, SceneTilingCopyHook)
+
+namespace
+{
+    // The scene's two tiles are two whole passes in the engine, whatever the byte above says: its
+    // scene loop (sub_82565060) stores 1 to 82D13D94, calls BeginTile(0) (sub_824213D8, r4 the
+    // tile), draws the scene (sub_825581A8), EndTile (sub_82421650), then stores 2 and does the
+    // same for tile 1. With the tiling byte off, BeginTile(1) is a plain clear, so the second pass
+    // replaces the first, and it draws only what the visibility setup gave its tile: no distant
+    // terrain, objects coming and going at the tile's edge. Skipping the second pass, or turning
+    // the engine's tile switch 82D13CEA off, left the frame without its scene resolves (red);
+    // giving the second pass both tiles' mask bits (82D13D94 = 3) changed nothing, as whole groups
+    // are filtered before the mask.
+    //
+    // What decides each pass's objects is the visibility setup (sub_8254EEB8), which for any target
+    // wider than 640 hands the two tile rectangles to sub_82AB65E0(obj, 82D13DA0, 2). So with the
+    // native renderer the tiles it gets are the top kDefaultTileSplit rows and the rest of the
+    // screen, instead of 1280x512 and 1280x208: the second pass, the one that stays, draws nearly
+    // everything and the first nearly nothing. The two must not overlap: with both the whole
+    // screen the distant terrain came back too, but the game hung once the level had loaded.
+    //
+    // Environment variables (tests; e.g. the launcher's env.txt; native renderer only):
+    //   DA2_TILE_RECTS=<rows>  another height for tile 0 (1..719)
+    //   DA2_TILE_RECTS=game    the game's own tiles (no change)
+    //   DA2_TILE_RECTS=full    both tiles the whole screen (hangs, see above)
+    //   DA2_SKIP_TILE0=1       the first pass's scene draw is skipped (its Begin and End stay)
+    //   DA2_LOG_RESOLVES=1     each distinct caller of the D3D resolve (sub_8262A9B0), with its
+    //                          arguments, destination and the tile state, once in da2.log
+    constexpr uint32_t kTileRects = 0x82D13DA0;     // D3DRECT {x1, y1, x2, y2}[2]
+    constexpr uint32_t kTilePassActive = 0x82D4C07C; // byte: BeginTile's MSAA path sets it
+    constexpr uint32_t kSceneTileMask = 0x82D13D94;
+    constexpr uint32_t kSceneTilesSwitch = 0x82D13CEA;
+
+    bool EnvIs(const char* name, const char* value)
+    {
+        const char* text = getenv(name);
+        return text && strcmp(text, value) == 0;
+    }
+
+    constexpr uint32_t kDefaultTileSplit = 8;
+
+    // Read at first use: the launcher applies env.txt after it loads this library.
+    // 0: the game's own tiles; 720: both the whole screen; else the rows of tile 0.
+    uint32_t TileSplit()
+    {
+        static const uint32_t s_rows = [] {
+            const char* text = getenv("DA2_TILE_RECTS");
+            if (!text || !*text)
+                return kDefaultTileSplit;
+            if (strcmp(text, "game") == 0)
+                return 0u;
+            if (strcmp(text, "full") == 0)
+                return 720u;
+            const long rows = strtol(text, nullptr, 10);
+            return rows >= 1 && rows <= 719 ? uint32_t(rows) : kDefaultTileSplit;
+        }();
+        return s_rows;
+    }
+    bool SkipFirstTile() { static const bool s_on = EnvIs("DA2_SKIP_TILE0", "1"); return s_on; }
+    bool LogResolves() { static const bool s_on = EnvIs("DA2_LOG_RESOLVES", "1"); return s_on; }
+    uint32_t s_currentTile = 0; // render thread only
+
+    void TileRectsHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    {
+        const uint32_t split = TileSplit();
+        if (!split || ctx.r4.u32 != kTileRects || ctx.r5.u32 != 2 || !da2::gpu::native::Active())
+        {
+            original(ctx, base);
+            return;
+        }
+        uint32_t saved[8];
+        for (uint32_t i = 0; i < 8; i++)
+            saved[i] = PPC_LOAD_U32(kTileRects + i * 4);
+        // Tile 0: rows 0..split; tile 1: rows split..720 (or both 0..720 with "full").
+        PPC_STORE_U32(kTileRects + 4, 0);
+        PPC_STORE_U32(kTileRects + 12, split);
+        PPC_STORE_U32(kTileRects + 16 + 4, split == 720 ? 0 : split);
+        PPC_STORE_U32(kTileRects + 16 + 12, 720);
+        static bool s_logged = false;
+        if (!s_logged)
+        {
+            s_logged = true;
+            LOGI("Native renderer: the scene's visibility tiles are rows 0-{} and {}-720", split, split == 720 ? 0 : split);
+        }
+        original(ctx, base);
+        for (uint32_t i = 0; i < 8; i++)
+            PPC_STORE_U32(kTileRects + i * 4, saved[i]);
+    }
+
+    void BeginTileHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    {
+        s_currentTile = ctx.r4.u32;
+        original(ctx, base);
+    }
+
+    void SceneDrawHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    {
+        if (SkipFirstTile() && s_currentTile == 0 && da2::gpu::native::Active())
+        {
+            static bool s_logged = false;
+            if (!s_logged)
+            {
+                s_logged = true;
+                LOGI("Native renderer test: the first tile's scene draw is skipped (DA2_SKIP_TILE0=1)");
+            }
+            return;
+        }
+        original(ctx, base);
+    }
+
+    // r3 the device, r4..r7 the resolve's arguments (r6 the destination texture, when there is one).
+    void ResolveHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    {
+        if (LogResolves())
+        {
+            static std::unordered_set<uint64_t> s_seen;
+            const uint32_t destination = ctx.r6.u32;
+            uint32_t words[8] = {};
+            if (destination >= 0x40000000u && destination < 0xC0000000u)
+                for (uint32_t i = 0; i < 8; i++)
+                    words[i] = PPC_LOAD_U32(destination + i * 4);
+            const uint32_t state = (uint32_t(PPC_LOAD_U8(kTilePassActive)) << 24) | (PPC_LOAD_U32(kSceneTileMask) & 0xFF) << 16 |
+                (uint32_t(PPC_LOAD_U8(kSceneTilesSwitch)) << 8) | s_currentTile;
+            const uint64_t key = (uint64_t(uint32_t(ctx.lr)) << 32) ^ (uint64_t(words[6]) * 31) ^ (uint64_t(ctx.r4.u32) << 8) ^ state;
+            std::lock_guard lock(s_mutex);
+            if (s_seen.size() < 256 && s_seen.insert(key).second)
+            {
+                LOGI("Resolve from {:08X}: r4 {:08X} r5 {:08X} r6 {:08X} r7 {:08X} | dest {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} | "
+                     "tile pass {} mask {:08X} tiles switch {} msaa byte {} tile {}",
+                    uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32, destination, ctx.r7.u32,
+                    words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+                    PPC_LOAD_U8(kTilePassActive), PPC_LOAD_U32(kSceneTileMask), PPC_LOAD_U8(kSceneTilesSwitch),
+                    PPC_LOAD_U8(kSceneTilingCopy), s_currentTile);
+            }
         }
         original(ctx, base);
     }
 }
 
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_82D3BDF0, RenderBufferInitHook)
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_822197E0, SetVertexShaderHook)
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_82219528, SetPixelShaderHook)
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_8222F640, FirstBindHook)
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_82227F68, DrawVerticesHook)
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_82228358, DrawIndexedVerticesHook)
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_82227550, BeginVerticesHook)
-// (DA2) Mass Effect address, off until DA2's is found: GAME_HOOK_ONE(sub_82227A30, BeginIndexedVerticesHook)
+GAME_HOOK_ONE(sub_82AB65E0, TileRectsHook)
+GAME_HOOK_ONE(sub_824213D8, BeginTileHook)
+GAME_HOOK_ONE(sub_825581A8, SceneDrawHook)
+GAME_HOOK_ONE(sub_8262A9B0, ResolveHook)
+
+GAME_HOOK_ONE(sub_8261E668, CreateVertexShaderHook)
+GAME_HOOK_ONE(sub_8261E480, CreatePixelShaderHook)
+GAME_HOOK_ONE(sub_826285A0, DrawVerticesHook)
+GAME_HOOK_ONE(sub_826289B8, DrawIndexedVerticesHook)
+GAME_HOOK_ONE(sub_82627F78, DrawVerticesUPHook)
+GAME_HOOK_ONE(sub_82628500, DrawIndexedVerticesUPHook)
 
 #endif // XDROID360_NATIVE_RENDERER
