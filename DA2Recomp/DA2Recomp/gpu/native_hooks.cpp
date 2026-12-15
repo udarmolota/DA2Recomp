@@ -167,24 +167,25 @@ namespace
     // The scene's two tiles are two whole passes in the engine, whatever the byte above says: its
     // scene loop (sub_82565060) stores 1 to 82D13D94, calls BeginTile(0) (sub_824213D8, r4 the
     // tile), draws the scene (sub_825581A8), EndTile (sub_82421650), then stores 2 and does the
-    // same for tile 1. With the tiling byte off, BeginTile(1) is a plain clear, so the second pass
-    // replaces the first, and it draws only what the visibility setup gave its tile: no distant
-    // terrain, objects coming and going at the tile's edge. Skipping the second pass, or turning
-    // the engine's tile switch 82D13CEA off, left the frame without its scene resolves (red);
-    // giving the second pass both tiles' mask bits (82D13D94 = 3) changed nothing, as whole groups
-    // are filtered before the mask.
-    //
-    // What decides each pass's objects is the visibility setup (sub_8254EEB8), which for any target
-    // wider than 640 hands the two tile rectangles to sub_82AB65E0(obj, 82D13DA0, 2). So with the
-    // native renderer the tiles it gets are the top kDefaultTileSplit rows and the rest of the
-    // screen, instead of 1280x512 and 1280x208: the second pass, the one that stays, draws nearly
-    // everything and the first nearly nothing. The two must not overlap: with both the whole
-    // screen the distant terrain came back too, but the game hung once the level had loaded.
+    // same for tile 1. Each pass draws what the visibility setup (sub_8254EEB8 ->
+    // sub_82AB65E0(obj, 82D13DA0, 2)) gave its tile. With the tiling byte off, BeginTile is a D3D
+    // Clear of depth and stencil only (flags 48) and two state calls (sub_82616DE8 and
+    // sub_82616E18, dev, 2), the same for both tiles: the colour stays, but the second pass's depth
+    // starts empty, so its sky covered everything the first pass had drawn. What was left was the
+    // second tile's objects: no distant terrain, objects coming and going at the tile's edge; in
+    // the Gallows courtyard, with other splits of the screen, the near floor or nearly everything
+    // went. So with the native renderer BeginTile(1) is skipped: the second pass draws its
+    // objects into the first pass's colour and depth, the sky stays behind both, and the frame has
+    // every object of both tiles. Skipping the second pass instead, or turning the engine's tile
+    // switch 82D13CEA off, left the frame without its scene resolves (red); giving the second
+    // pass both tiles' mask bits (82D13D94 = 3) changed nothing, as whole groups are filtered
+    // before the mask; splitting the screen differently for visibility works in some places only.
     //
     // Environment variables (tests; e.g. the launcher's env.txt; native renderer only):
-    //   DA2_TILE_RECTS=<rows>  another height for tile 0 (1..719)
-    //   DA2_TILE_RECTS=game    the game's own tiles (no change)
-    //   DA2_TILE_RECTS=full    both tiles the whole screen (hangs, see above)
+    //   DA2_TILE_RECTS=<rows>  visibility tiles of the top <rows> rows (1..719) and the rest
+    //   DA2_TILE_RECTS=full    both visibility tiles the whole screen (the game hung once the level
+    //                          had loaded)
+    //   DA2_KEEP_TILE1_CLEAR=1 BeginTile(1) runs as the game has it (the pre-da2-19 behaviour)
     //   DA2_SKIP_TILE0=1       the first pass's scene draw is skipped (its Begin and End stay)
     //   DA2_LOG_RESOLVES=1     each distinct caller of the D3D resolve (sub_8262A9B0), with its
     //                          arguments, destination and the tile state, once in da2.log
@@ -199,7 +200,7 @@ namespace
         return text && strcmp(text, value) == 0;
     }
 
-    constexpr uint32_t kDefaultTileSplit = 8;
+    constexpr uint32_t kDefaultTileSplit = 0; // the game's own visibility tiles
 
     // Read at first use: the launcher applies env.txt after it loads this library.
     // 0: the game's own tiles; 720: both the whole screen; else the rows of tile 0.
@@ -207,10 +208,8 @@ namespace
     {
         static const uint32_t s_rows = [] {
             const char* text = getenv("DA2_TILE_RECTS");
-            if (!text || !*text)
+            if (!text || !*text || strcmp(text, "game") == 0)
                 return kDefaultTileSplit;
-            if (strcmp(text, "game") == 0)
-                return 0u;
             if (strcmp(text, "full") == 0)
                 return 720u;
             const long rows = strtol(text, nullptr, 10);
@@ -218,6 +217,7 @@ namespace
         }();
         return s_rows;
     }
+    bool KeepSecondTileClear() { static const bool s_on = EnvIs("DA2_KEEP_TILE1_CLEAR", "1"); return s_on; }
     bool SkipFirstTile() { static const bool s_on = EnvIs("DA2_SKIP_TILE0", "1"); return s_on; }
     bool LogResolves() { static const bool s_on = EnvIs("DA2_LOG_RESOLVES", "1"); return s_on; }
     uint32_t s_currentTile = 0; // render thread only
@@ -252,6 +252,19 @@ namespace
     void BeginTileHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
         s_currentTile = ctx.r4.u32;
+        // The second tile keeps the first one's depth (see above); only with the tiling byte off,
+        // where BeginTile is just that clear and state.
+        if (ctx.r4.u32 == 1 && PPC_LOAD_U8(kSceneTilingCopy) == 0 && !KeepSecondTileClear() &&
+            da2::gpu::native::Active())
+        {
+            static bool s_logged = false;
+            if (!s_logged)
+            {
+                s_logged = true;
+                LOGI("Native renderer: the scene's second tile draws over the first (no depth clear)");
+            }
+            return;
+        }
         original(ctx, base);
     }
 
