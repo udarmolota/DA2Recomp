@@ -29,9 +29,15 @@
 
 #include "nfsmw_nativo_ganchos.h"
 
+#include <chrono>
+#include <cstring>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
+
+// Draw calls seen by the hooks below; the scene diagnostic reads it per pass.
+static uint32_t g_drawCount = 0;
 
 namespace
 {
@@ -97,6 +103,7 @@ namespace
     template <nativo::FuncionDibujo kFunction>
     void DrawHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
+        ++g_drawCount;
         nativo::AnotarDibujo(kFunction, base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
         original(ctx, base);
         // A record its FlushState didn't take goes to the queue.
@@ -188,7 +195,8 @@ namespace
     //   DA2_KEEP_TILE1_CLEAR=1 BeginTile(1) runs as the game has it (the pre-da2-19 behaviour)
     //   DA2_SKIP_TILE0=1       the first pass's scene draw is skipped (its Begin and End stay)
     //   DA2_LOG_RESOLVES=1     each distinct caller of the D3D resolve (sub_8262A9B0), with its
-    //                          arguments, destination and the tile state, once in da2.log
+    //                          arguments, destination and the tile state, once in da2.log; and
+    //                          every resolve after a pause of its caller (da2-21 diagnostic)
     constexpr uint32_t kTileRects = 0x82D13DA0;     // D3DRECT {x1, y1, x2, y2}[2]
     constexpr uint32_t kTilePassActive = 0x82D4C07C; // byte: BeginTile's MSAA path sets it
     constexpr uint32_t kSceneTileMask = 0x82D13D94;
@@ -249,9 +257,24 @@ namespace
             PPC_STORE_U32(kTileRects + i * 4, saved[i]);
     }
 
+    // Scene diagnostic (da2-20): per call of the scene loop (sub_82565060), the tile switch
+    // (82D13CEA), the passes drawn, whether BeginTile(1) was skipped, the visibility rects
+    // (82D13DA0) and the draws of each pass. A line goes to da2.log whenever anything but the
+    // draw counts changes, and at most every 10 s otherwise.
+    struct SceneFrame
+    {
+        uint32_t passes = 0;
+        uint32_t draws[3] = {};
+        bool tile1Skipped = false;
+        uint32_t beginTiles = 0;
+    };
+    SceneFrame s_frame; // render thread only
+    uint64_t s_sceneLoops = 0;
+
     void BeginTileHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
         s_currentTile = ctx.r4.u32;
+        ++s_frame.beginTiles;
         // The second tile keeps the first one's depth (see above); only with the tiling byte off,
         // where BeginTile is just that clear and state.
         if (ctx.r4.u32 == 1 && PPC_LOAD_U8(kSceneTilingCopy) == 0 && !KeepSecondTileClear() &&
@@ -263,6 +286,7 @@ namespace
                 s_logged = true;
                 LOGI("Native renderer: the scene's second tile draws over the first (no depth clear)");
             }
+            s_frame.tile1Skipped = true;
             return;
         }
         original(ctx, base);
@@ -270,6 +294,17 @@ namespace
 
     void SceneDrawHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
+        const uint32_t before = g_drawCount;
+        struct Count
+        {
+            uint32_t before;
+            ~Count()
+            {
+                const uint32_t pass = s_frame.passes < 3 ? s_frame.passes : 2;
+                s_frame.draws[pass] += g_drawCount - before;
+                ++s_frame.passes;
+            }
+        } count{before};
         if (SkipFirstTile() && s_currentTile == 0 && da2::gpu::native::Active())
         {
             static bool s_logged = false;
@@ -297,7 +332,29 @@ namespace
             const uint32_t state = (uint32_t(PPC_LOAD_U8(kTilePassActive)) << 24) | (PPC_LOAD_U32(kSceneTileMask) & 0xFF) << 16 |
                 (uint32_t(PPC_LOAD_U8(kSceneTilesSwitch)) << 8) | s_currentTile;
             const uint64_t key = (uint64_t(uint32_t(ctx.lr)) << 32) ^ (uint64_t(words[6]) * 31) ^ (uint64_t(ctx.r4.u32) << 8) ^ state;
+            // (da2-21 diagnostic) Besides each distinct call, log every call that follows a pause of
+            // its caller (half a second or more without a resolve from it): the one-shot copies,
+            // such as the frozen frame behind the loading and death screens (A07F3DD0), which the
+            // key above shows only once. The destination's fetch constant (words 8..13) gives the
+            // copy's address, to match it with the renderer's log.
+            static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_lastCall;
+            static uint32_t s_oneShots = 0;
+            const auto now = std::chrono::steady_clock::now();
             std::lock_guard lock(s_mutex);
+            auto& last = s_lastCall[uint32_t(ctx.lr)];
+            const bool afterPause = last != std::chrono::steady_clock::time_point{} && now - last >= std::chrono::milliseconds(500);
+            last = now;
+            if (afterPause && s_oneShots < 4000)
+            {
+                s_oneShots++;
+                uint32_t fetch[6] = {};
+                if (destination >= 0x40000000u && destination < 0xC0000000u)
+                    for (uint32_t i = 0; i < 6; i++)
+                        fetch[i] = PPC_LOAD_U32(destination + 32 + i * 4);
+                LOGI("Resolve again from {:08X}: dest {:08X} fetch {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} | r4 {:08X} tiles switch {} tile {}",
+                    uint32_t(ctx.lr), destination, fetch[0], fetch[1], fetch[2], fetch[3], fetch[4], fetch[5],
+                    ctx.r4.u32, PPC_LOAD_U8(kSceneTilesSwitch), s_currentTile);
+            }
             if (s_seen.size() < 256 && s_seen.insert(key).second)
             {
                 LOGI("Resolve from {:08X}: r4 {:08X} r5 {:08X} r6 {:08X} r7 {:08X} | dest {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} | "
@@ -312,6 +369,89 @@ namespace
     }
 }
 
+namespace
+{
+    void SceneLoopHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    {
+        s_frame = SceneFrame{};
+        const uint32_t drawsBefore = g_drawCount;
+        original(ctx, base);
+        ++s_sceneLoops;
+
+        uint32_t rects[8];
+        for (int i = 0; i < 8; ++i)
+            rects[i] = PPC_LOAD_U32(kTileRects + 4 * i);
+        const uint32_t tileSwitch = PPC_LOAD_U8(kSceneTilesSwitch);
+        const uint32_t tilingCopy = PPC_LOAD_U8(kSceneTilingCopy);
+
+        static uint32_t s_lastKey[12] = {~0u};
+        const uint32_t key[12] = {tileSwitch, tilingCopy, s_frame.passes, s_frame.beginTiles,
+            uint32_t(s_frame.tile1Skipped), rects[0], rects[1], rects[2], rects[3], rects[4], rects[5],
+            rects[6] ^ (rects[7] << 16)};
+        static auto s_lastLog = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        const bool changed = memcmp(key, s_lastKey, sizeof(key)) != 0;
+        if (!changed && now - s_lastLog < std::chrono::seconds(10))
+            return;
+        memcpy(s_lastKey, key, sizeof(key));
+        s_lastLog = now;
+        LOGI("Scene {} #{}: tile switch {} msaa copy {} | passes {} begin-tiles {} tile1 skipped {} | "
+            "rects ({},{})-({},{}) ({},{})-({},{}) | draws pass0 {} pass1 {} more {} loop {}",
+            changed ? "CHANGE" : "state", s_sceneLoops, tileSwitch, tilingCopy, s_frame.passes,
+            s_frame.beginTiles, s_frame.tile1Skipped ? 1 : 0, rects[0], rects[1], rects[2], rects[3],
+            rects[4], rects[5], rects[6], rects[7], s_frame.draws[0], s_frame.draws[1],
+            s_frame.draws[2], g_drawCount - drawsBefore);
+    }
+}
+
+namespace
+{
+    // Camera diagnostic (da2-24): what the visibility setup sub_8254EEB8 (r3 the scene view, r4 the
+    // camera) culls with. The world vanished after a dialogue, depending on the view angle: the game
+    // itself submitted 29 draws instead of 700. The function's locals are read from its stack frame
+    // right after it returns (frame 672 bytes; nothing else has run on that stack yet), so the game
+    // sees no extra call: +128 left/right/top/bottom, near, far (floats) and the off-center flag,
+    // +160 direction, +192 up, +224 position. One line per camera and second in da2.log; "draws/frame"
+    // is the average of all Draw* calls per scene loop since the last line of any camera.
+    void VisibilitySetupHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
+    {
+        constexpr uint32_t kFrameSize = 672;
+        const uint32_t view = ctx.r3.u32, camera = ctx.r4.u32, frame = ctx.r1.u32 - kFrameSize;
+        original(ctx, base);
+
+        static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_lastLog;
+        static uint32_t s_lines = 0, s_lastDraws = 0;
+        static uint64_t s_lastLoops = 0;
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(s_mutex);
+        if (s_lines >= 20000 || s_lastLog.size() > 256)
+            return;
+        auto [entry, isNew] = s_lastLog.try_emplace(camera, now);
+        if (!isNew && now - entry->second < std::chrono::seconds(1))
+            return;
+        entry->second = now;
+        ++s_lines;
+        const auto value = [&](uint32_t offset) {
+            const uint32_t bits = PPC_LOAD_U32(frame + offset);
+            float f;
+            memcpy(&f, &bits, sizeof(f));
+            return f;
+        };
+        const uint32_t draws = g_drawCount;
+        const uint64_t loops = s_sceneLoops;
+        const double perFrame = loops > s_lastLoops ? double(draws - s_lastDraws) / double(loops - s_lastLoops) : 0.0;
+        s_lastDraws = draws;
+        s_lastLoops = loops;
+        LOGI("Camera {:08X} view {:08X}{}: pos ({:.2f}, {:.2f}, {:.2f}) dir ({:.3f}, {:.3f}, {:.3f}) up ({:.3f}, {:.3f}, {:.3f}) | "
+            "frustum {:.4f} {:.4f} {:.4f} {:.4f} near {:.3f} far {:.1f} flag {} | loop {} draws/frame {:.0f}",
+            camera, view, isNew ? " NEW" : "", value(224), value(228), value(232), value(160), value(164), value(168),
+            value(192), value(196), value(200), value(128), value(132), value(136), value(140), value(144), value(148),
+            PPC_LOAD_U32(frame + 152), loops, perFrame);
+    }
+}
+
+GAME_HOOK_ONE(sub_8254EEB8, VisibilitySetupHook)
+GAME_HOOK_ONE(sub_82565060, SceneLoopHook)
 GAME_HOOK_ONE(sub_82AB65E0, TileRectsHook)
 GAME_HOOK_ONE(sub_824213D8, BeginTileHook)
 GAME_HOOK_ONE(sub_825581A8, SceneDrawHook)

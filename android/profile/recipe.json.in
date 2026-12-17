@@ -1,6 +1,6 @@
 {
   "format": 2,
-  "version": "da2-19",
+  "version": "da2-24",
   "game": { "id": "da2", "title": "Dragon Age II", "title_ids": ["4541090B"] },
   "source": { "formats": ["xiso"], "pick": "file" },
   "requires": { "kit": 1, "abi": @ABI@, "tools": { "clang": "@CLANG@", "xenonrecomp": "@XENONRECOMP@" } },

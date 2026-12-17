@@ -2,6 +2,9 @@
 #include "memory.h"
 #include "types.h"
 #include "gpu/xenia_host.h"
+#if defined(XDROID360_DA2_PORTRAITS)
+#include <atomic>
+#endif
 
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -16,6 +19,16 @@ namespace da2::kernel
     static PageHeap s_physical;    // physical 0x00000000-0x1FFFFFFF
 
     constexpr uint64_t kPhysicalSize = 0x20000000;
+
+#if defined(XDROID360_DA2_PORTRAITS)
+    // The GPU thread only reads generations. Never touch Vulkan objects from the heap lock.
+    static std::atomic<uint32_t> s_pageGeneration[kPhysicalSize / 4096]{};
+
+    extern "C" uint32_t Da2PhysicalPageGeneration(uint32_t physical)
+    {
+        return s_pageGeneration[(physical & 0x1FFFFFFFu) >> 12].load(std::memory_order_acquire);
+    }
+#endif
     constexpr uint32_t kKernelHeapBase = 0x80100000;
     constexpr uint32_t kKernelHeapEnd = 0x82000000;
 
@@ -383,6 +396,10 @@ namespace da2::kernel
             const uint8_t ever = m_pages[i].everCommitted;
             m_pages[i] = Page{};
             m_pages[i].everCommitted = ever;
+#if defined(XDROID360_DA2_PORTRAITS)
+            if (this == &s_physical)
+                s_pageGeneration[i].fetch_add(1, std::memory_order_release);
+#endif
         }
         if (releasedSize)
             *releasedSize = uint32_t(count * m_pageSize);

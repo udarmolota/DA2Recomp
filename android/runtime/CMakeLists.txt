@@ -70,6 +70,8 @@ set(XDROID360_DEPS_ROOT ${XDROID360_ROOT})
 set(XDROID360_GEN_DIR ${CMAKE_BINARY_DIR}/xenia-vulkan/gen)
 add_subdirectory(${XDROID360_ROOT}/native-renderer ${CMAKE_BINARY_DIR}/native-renderer)
 add_dependencies(native-renderer xenia-spirv-shaders)
+# DA2 party portraits share UI addresses. Keep this guard local to this build.
+target_compile_definitions(native-renderer PUBLIC XDROID360_DA2_PORTRAITS=1)
 
 # ---------------------------------------------------------------- XenonUtils (XEX loading)
 

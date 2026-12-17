@@ -107,7 +107,12 @@ namespace da2::gpu::native
             // (328x182): xdroid360_tamano_por_fetch sizes a resolved texture by what the game's fetch
             // constant declares. Without it the blurred copy was stretched over the scene (a shifted,
             // translucent ghost of near objects in the cinematics).
-            for (const char* name : { "xdroid360_oclusion_acumulada", "xdroid360_alias_edram",
+            // (DA2) Not State of Decay's xdroid360_oclusion_acumulada (the faked occlusion count as a
+            // free-running counter): DA2's GetData (sub_82622840) subtracts a begin count that the
+            // renderer zeroes, so each query returned the whole counter. Umbra reads it as a signed
+            // int (sub_82AB45A8), and after 2^31 / 1000 queries, some 14 minutes of play, it turned
+            // negative and nearly the whole world was culled. Off, every query reads 1000 samples.
+            for (const char* name : { "xdroid360_alias_edram",
                                       "xdroid360_fetch_tipo_invalido", "xdroid360_texturas_gamma",
                                       "xdroid360_copias_hdr", "xdroid360_texturas_expand",
                                       "xdroid360_sesgo_copias", "xdroid360_tamano_por_fetch" })
