@@ -120,8 +120,13 @@ namespace da2::gpu::native
                 if (!rex::cvar::GetFlagInfo(name) || !rex::cvar::SetFlagByName(name, "true"))
                     LOGW("Native renderer setting {}: not set (an older renderer?)", name);
             }
+            // (DA2) 2: the value of a depth-mode Clear always comes from its vertices, not only when
+            // RB_DEPTH_CLEAR is 0. DA2's D3D clears a colour target in that mode too (sub_82625E10):
+            // the packed colour's top 24 bits are the vertices' z and the low 8 the stencil reference,
+            // while RB_DEPTH_CLEAR keeps the last depth clear's value. With 1 the scene was cleared to
+            // white instead of black (the character creation's background).
             if (!rex::cvar::GetFlagInfo("xdroid360_borrado_d3d_vertices") ||
-                !rex::cvar::SetFlagByName("xdroid360_borrado_d3d_vertices", "1"))
+                !rex::cvar::SetFlagByName("xdroid360_borrado_d3d_vertices", "2"))
                 LOGW("Native renderer setting xdroid360_borrado_d3d_vertices: not set");
             // (DA2) Its distortion pass reads an offset texture (640x360 at EDRAM base 400) that the
             // game clears to neutral grey with a D3D Clear carrying the colour in its vertices. The

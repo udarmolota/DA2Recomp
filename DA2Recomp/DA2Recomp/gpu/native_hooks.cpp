@@ -36,6 +36,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
+// The game's D3D Clear wrapper, which BeginTileHook calls.
+extern "C" PPC_FUNC(__imp__sub_82626B58);
+
 // Draw calls seen by the hooks below; the scene diagnostic reads it per pass.
 static uint32_t g_drawCount = 0;
 
@@ -193,6 +196,7 @@ namespace
     //   DA2_TILE_RECTS=full    both visibility tiles the whole screen (the game hung once the level
     //                          had loaded)
     //   DA2_KEEP_TILE1_CLEAR=1 BeginTile(1) runs as the game has it (the pre-da2-19 behaviour)
+    //   DA2_NO_SCENE_CLEAR=1   the scene's colour isn't cleared at BeginTile(0) (before da2-25)
     //   DA2_SKIP_TILE0=1       the first pass's scene draw is skipped (its Begin and End stay)
     //   DA2_LOG_RESOLVES=1     each distinct caller of the D3D resolve (sub_8262A9B0), with its
     //                          arguments, destination and the tile state, once in da2.log; and
@@ -201,6 +205,7 @@ namespace
     constexpr uint32_t kTilePassActive = 0x82D4C07C; // byte: BeginTile's MSAA path sets it
     constexpr uint32_t kSceneTileMask = 0x82D13D94;
     constexpr uint32_t kSceneTilesSwitch = 0x82D13CEA;
+    constexpr uint32_t kDevicePointer = 0x82D4C078; // the D3D device BeginTile uses
 
     bool EnvIs(const char* name, const char* value)
     {
@@ -226,6 +231,7 @@ namespace
         return s_rows;
     }
     bool KeepSecondTileClear() { static const bool s_on = EnvIs("DA2_KEEP_TILE1_CLEAR", "1"); return s_on; }
+    bool NoSceneClear() { static const bool s_on = EnvIs("DA2_NO_SCENE_CLEAR", "1"); return s_on; }
     bool SkipFirstTile() { static const bool s_on = EnvIs("DA2_SKIP_TILE0", "1"); return s_on; }
     bool LogResolves() { static const bool s_on = EnvIs("DA2_LOG_RESOLVES", "1"); return s_on; }
     uint32_t s_currentTile = 0; // render thread only
@@ -273,6 +279,8 @@ namespace
 
     void BeginTileHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
     {
+        const bool clearScene = ctx.r4.u32 == 0 && PPC_LOAD_U8(kSceneTilingCopy) == 0 && !NoSceneClear() &&
+            da2::gpu::native::Active();
         s_currentTile = ctx.r4.u32;
         ++s_frame.beginTiles;
         // The second tile keeps the first one's depth (see above); only with the tiling byte off,
@@ -290,6 +298,32 @@ namespace
             return;
         }
         original(ctx, base);
+        if (clearScene)
+        {
+            // With the tiling byte on, BeginTile clears the colour to opaque black (D3D Clear
+            // sub_82626B58: no rectangles, flags 15 = the four targets, colour, z 1.0); with it off,
+            // as we set it (above), only depth and stencil. Each frame then started from the last
+            // finished one, and where no sky covers it the bloom added up to white: the character
+            // creation's background. So the same clear, with the game's arguments. The tiled branch
+            // also needs the render target object's byte +192, which the game sets around the world's
+            // scene only (sub_82456530); in the menus' scenes it is 0, and they need the clear most.
+            // What the call changes are volatile registers, free once BeginTile has returned.
+            static bool s_logged = false;
+            if (!s_logged)
+            {
+                s_logged = true;
+                LOGI("Native renderer: the scene's colour is cleared to black, as in the tiled path");
+            }
+            ctx.r3.u64 = PPC_LOAD_U32(kDevicePointer);
+            ctx.r4.u64 = 0;
+            ctx.r5.u64 = 0;
+            ctx.r6.u64 = 15;
+            ctx.r7.u64 = 0xFF000000u;
+            ctx.r9.u64 = 0;
+            ctx.r10.u64 = 0;
+            ctx.f1.f64 = 1.0;
+            __imp__sub_82626B58(ctx, base);
+        }
     }
 
     void SceneDrawHook(PPCContext& ctx, uint8_t* base, PPCFunc* original)
